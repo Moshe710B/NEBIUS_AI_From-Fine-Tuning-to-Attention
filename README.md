@@ -1,260 +1,295 @@
-# From Fine-Tuning to Attention — Inside LLMs
+# From Fine-Tuning to Attention — Project Review
 
-Homework solution for **L11 — LLM Deep Dive** (Nebius AI Dev). The notebook
-[`From_Finetuning_to_Attention_Inside_LLMs.ipynb`](From_Finetuning_to_Attention_Inside_LLMs.ipynb)
-covers two parts:
-
-- **Part 1 (75 pts)** — QLoRA fine-tuning of two LLMs for level-adaptive QA
-  (child / student / expert).
-- **Part 2 (25 pts)** — Implementing and analyzing scaled dot-product attention.
+A deep walkthrough of what was built, what was probed, and what we learned —
+from the data we synthesized, through the two fine-tuned models, to the
+attention mechanism we implemented from scratch.
 
 ---
 
-## 1. How to run (Google Colab)
+## 1. The premise
 
-1. Open the notebook in Colab.
-2. **Runtime → Change runtime type → T4 GPU** (free tier is enough). The code
-   auto-detects bf16 vs. fp16, so it runs on T4 (no bf16) and on newer GPUs.
-3. **Place the API key file on the Colab server:** in the Colab Files panel
-   (left sidebar, folder icon), drag `NebiusAPIK.txt` into `/content/`. The file
-   must contain **only** the key, starting with `v1.` and nothing else (no
-   quotes, line numbers, or trailing newline issues — the loader strips
-   whitespace and asserts the `v1.` prefix).
-4. **Run all cells top-to-bottom.** Order matters — cells 14 and 17 depend on
-   `train_df` / `test_df` built in cell 11 and on the trained models from cell 14.
+Modern language models are powerful generalists, but most real-world uses need
+a *narrow*, consistent behaviour: respond in a certain style, follow a certain
+format, adapt to a certain audience. There are two ways to bend a model toward
+that behaviour — engineer the prompt, or change the weights. This project
+explores the second path on a concrete problem: making a small LLM answer a
+question at a chosen explanation level (a child, a student, or a domain
+expert). The same project also opens the hood and rebuilds the attention
+mechanism that gives Transformers their behaviour in the first place, so that
+the fine-tuning above isn't a black box.
 
-Approximate runtime on a T4:
-- Cell 11 (data generation, ~157 API calls): 10–15 min.
-- Cell 14 (fine-tuning both models): 10–20 min.
-- Cell 17 (eval + LLM judge, ~80 API calls): 3–5 min.
-
-Files produced in `/content/`:
-- `train.jsonl`, `test.jsonl` — the generated dataset.
-- `smollm2-qlora-adapter/`, `flant5-qlora-adapter/` — saved LoRA adapters.
+The setup is intentionally modest — two small models, a few hundred training
+examples, free-tier GPU — because the interesting question is not "can we
+match GPT-4?" but "can a tiny model genuinely learn a new behaviour from a
+small, carefully built dataset, on a single consumer GPU, using only adapter
+weights?" The answer turns out to be yes, with caveats.
 
 ---
 
-## 2. Repo contents
+## 2. Building the dataset
 
-| File | Purpose |
-|---|---|
-| `From_Finetuning_to_Attention_Inside_LLMs.ipynb` | The graded notebook. |
-| `NebiusAPIK.txt` | Your Nebius AI Studio API key (kept local; **do not commit**). |
-| `README.md` | This file. |
+We started from the Databricks Dolly-15k corpus and filtered it down to
+open-ended `why / how / what is / explain` questions in the `open_qa`
+category — about 580 high-quality knowledge questions, each with a single
+reference answer. The reference answers are written for a generic adult
+reader; the project's goal is to produce *three* versions of each.
 
----
+We treated a strong external model (Llama-3.3-70B running on Nebius AI Studio)
+as a *labeller* rather than as a generator at inference time. For each
+question, it received the original Dolly reference and was asked to rewrite
+the answer at three levels — simple-and-intuitive for a child, balanced
+educational for a student, precise-and-technical for an expert — returned as
+a single JSON object.
 
-## 3. Part 1 — QLoRA Fine-Tuning (75 pts)
+A few design choices matter here:
 
-### Task 1.1 — Prepare a custom dataset (15 pts)
+- **JSON-mode with a graceful fallback.** When the endpoint supports
+  `response_format=json_object`, we use it; if not, the code automatically
+  retries without it and extracts the JSON object from free-text using a
+  tolerant regex. This is what kept the run reliable across model swaps.
+- **A small pilot before the full sweep.** Three questions were generated and
+  printed first, so any structural problem (missing keys, malformed JSON,
+  authentication issues) would surface on a 6-second probe rather than during
+  the 15-minute full run.
+- **Two on-disk formats from one record.** A causal LM wants a single text
+  blob (`### Question / ### Expertise level / ### Answer`), while a seq2seq
+  model wants explicit `input` and `target` strings. Both views are produced
+  from the same canonical record, so the dataset stays consistent across
+  models.
+- **Strict train/test separation.** The 20 test examples were drawn from
+  questions *after* the training slice, so the test set is held-out by
+  construction and was reviewed for quality before use.
 
-**What we did**
-- Loaded the first 5000 rows of `databricks/databricks-dolly-15k` and filtered
-  to **`open_qa`** examples whose instruction starts with `why / how / what is /
-  explain` (~580 questions).
-- For each question, we called the **Nebius AI Studio** OpenAI-compatible
-  endpoint (`https://api.studio.nebius.com/v1/`) with
-  **`meta-llama/Llama-3.3-70B-Instruct`** to rewrite the Dolly reference answer
-  at three explanation levels — `child`, `student`, `expert` — returned as a
-  single JSON object.
-- Robustness: JSON-mode is used when supported; if the model rejects
-  `response_format`, the cell automatically falls back to free-text and
-  extracts the JSON. Retries on transient failures.
-- **Pipeline test** on 3 examples before the full run (as the assignment
-  recommends), then full generation: **150 train questions × 3 = 450 training
-  examples** and a **separate 20-example test set** drawn from later in the
-  filtered list (no overlap with training).
-- Two formats are derived from the same records to match each model's
-  architecture:
-  - Causal LM (SmolLM2): a single `text` field
-    `### Question:\n ... \n### Expertise level:\n ... \n### Answer:\n ...`
-  - Seq2seq (flan-t5): separate `input` (`Question: ... \nExpertise level: ...`)
-    and `target` (the answer).
-- Saved as `train.jsonl` / `test.jsonl`, reloaded to verify they parse, and
-  shown in the notebook as `pandas` DataFrames (a submission requirement).
-
-**Why this matters**
-The dataset is the only thing that teaches the models *what "child", "student",
-"expert" means* in this context. We use a strong external model (Llama-3.3-70B)
-purely as a labeller — the small SmolLM2 and flan-t5 then distill that
-behaviour into adapter weights they can carry without the labeller at
-inference time.
-
-### Task 1.2 — Fine-tune with QLoRA (10 pts)
-
-**What we did**
-- Loaded each base model in **4-bit NF4 quantization** with double quantization,
-  then ran `prepare_model_for_kbit_training` to enable gradient checkpointing
-  and the training-friendly settings 4-bit weights require.
-- Attached **LoRA adapters** (rank=16, alpha=32, dropout=0.05) to the attention
-  projection layers:
-  - SmolLM2 (decoder-only): `q_proj, k_proj, v_proj, o_proj`, `TaskType.CAUSAL_LM`.
-  - flan-t5 (encoder-decoder): `q, k, v, o`, `TaskType.SEQ_2_SEQ_LM`.
-- Trained **only the adapter parameters** — the 4-bit base weights are frozen.
-- SmolLM2 trained with `trl.SFTTrainer` + `SFTConfig` on the single `text`
-  field (3 epochs, lr=2e-4, paged AdamW 8-bit).
-- flan-t5 trained with `Seq2SeqTrainer` + `DataCollatorForSeq2Seq` on
-  tokenized input/target pairs (5 epochs, lr=3e-4).
-- Saved both adapters to disk.
-
-**Why "QLoRA"**
-Q = the frozen base weights are quantized to 4 bits, so the giant matrices live
-in ~1/4 the memory of fp16 and are de-quantized on the fly during forward /
-backward. LoRA = we never touch those frozen weights; instead, a tiny
-low-rank update `ΔW = B·A` is trained per target layer. The optimizer only
-tracks state for those few parameters, so optimizer memory (usually the
-largest cost) is negligible. The combination is what makes fine-tuning
-feasible on a T4 GPU.
-
-### Task 1.3 — Evaluation (20 pts)
-
-**What we did**
-- For all 20 test examples we generated outputs from each model **both
-  before and after fine-tuning**. We avoid reloading the base model by using
-  `PeftModel.disable_adapter()` — the same object behaves as the base inside
-  that context manager and as the fine-tuned model outside it.
-- Used the same Nebius model as an **LLM judge** to fill the rubric's
-  "Better after FT?" and "Notes" columns. The judge sees the question, the
-  requested level, the expected answer, and both outputs, and returns a
-  short JSON verdict.
-- Two DataFrames are displayed — one per model — with the exact columns the
-  assignment specifies: `Question | Level | Base Output | Fine-tuned Output |
-  Expected Answer | Better after FT? | Notes`.
-
-**Why this matters**
-The judge gives a uniform automated assessment of *level fit*, clarity,
-relevance, and faithfulness, which is hard to do manually for 40 generations.
-The decision is recorded per row and a summary count is printed.
-
-### Task 1.4 — Model comparison & discussion (15 pts)
-
-Discussion is written in the notebook (markdown cell after Task 1.3). Key
-points:
-- **SmolLM2-360M-Instruct** (decoder-only, ~360M) shifts vocabulary and depth
-  most sharply between levels and produces longer, more fluent answers.
-- **flan-t5-small** (encoder-decoder, ~80M) follows target format crisply but
-  has limited capacity, so the three levels look more similar and `expert`
-  outputs are often terse.
-- Architecture matters: decoder-only is built for open-ended, style-controlled
-  continuation; encoder-decoder shines on short, well-specified transductions.
-
-### Task 1.5 — Conceptual questions (15 pts)
-
-Answered in the notebook. Summary:
-1. **After FT** the models start respecting the `expertise level` field and
-   produce stylistically distinct answers; the base models largely ignored it.
-2. **Why QLoRA is memory-efficient:** 4-bit base weights shrink the model
-   ~4–8×, and LoRA replaces the optimizer state of billions of parameters
-   with the state of a few million.
-3. **Higher LoRA rank** → more adapter capacity (helpful on complex tasks /
-   larger data), but more memory, more compute, and higher overfitting risk
-   on small datasets.
-4. **LoRA / QLoRA vs. prompt engineering** — prompting is free and instantly
-   flexible but limited in consistency, prompt length, and ability to teach
-   genuinely new behaviour; QLoRA is the cheapest path to baked-in,
-   consistent, format-respecting behaviour at modest up-front cost.
+The artifact is two JSONL files and two DataFrames, with every example
+carrying its question, its requested level, and its level-appropriate answer.
 
 ---
 
-## 4. Part 2 — Understanding Attention (25 pts)
+## 3. Fine-tuning two very different architectures
 
-### Task 2.1 — Scaled dot-product attention from scratch (5 pts)
+We deliberately fine-tuned two models that are structurally different:
 
-Implements
+- **SmolLM2-360M-Instruct** — a decoder-only causal LM, already
+  instruction-tuned, ~360M parameters. The natural fit for open-ended,
+  style-controlled generation.
+- **flan-t5-small** — an encoder-decoder model, ~80M parameters, very strong
+  at clean transductions but with limited generation capacity.
 
-\[
-\mathrm{Attention}(Q,K,V) = \mathrm{softmax}\!\left(\frac{QK^\top}{\sqrt{d_k}}\right) V
-\]
+Both were fine-tuned with **QLoRA** — the same recipe, just adapted to each
+architecture's task type and module names.
 
-in PyTorch:
+### What QLoRA actually does
 
-1. `scores = Q @ K.transpose(-2, -1)` — pairwise dot products.
-2. `scores /= sqrt(d_k)` — scaling prevents large magnitudes that would push
-   softmax into a near-one-hot regime with vanishing gradients.
-3. Optional `masked_fill(mask == 0, -inf)` — used for padding / causal masking.
-4. `softmax(dim=-1)` — turns scores into probabilities per query row.
-5. `output = attention_weights @ V` — weighted sum over values.
+The base weights of each model were loaded in **4-bit NF4** quantization with
+double quantization. That alone shrinks a model's memory footprint roughly
+four to eight times compared with fp16; the weights are de-quantized on the
+fly during forward and backward passes but never need to be stored in higher
+precision. We then attached **LoRA adapters** — small, low-rank update
+matrices that sit beside the frozen attention projection layers — and trained
+*only* those adapters. The base model never moves.
 
-A sanity check at the bottom confirms shapes are correct and that each row
-of `attention_weights` sums to 1.
+Two consequences are easy to overlook but central to why this works at all:
 
-### Task 2.2 — Visualize attention (5 pts)
+1. The optimizer state — which usually dominates memory during training —
+   tracks only the few-million adapter parameters, not the hundreds of
+   millions of frozen base parameters. That's why a 360M model trains
+   comfortably on a T4 that couldn't full-fine-tune even a tenth of that.
+2. The behaviour we teach lives entirely in the adapter weights. We can ship
+   them as a few-MB file alongside the base model, swap them in and out at
+   inference time, and keep multiple specialisations of the same base.
 
-`"the cat sat on the mat"` is tokenized, embedded with random vectors
-(`d_model=16`), and used as Q, K, and V (self-attention). The resulting 6×6
-attention matrix is plotted as a seaborn heatmap with the tokens as labels on
-both axes. Each row (the query) shows where that token attends across the
-keys.
+We also automated bf16/fp16 selection — T4 GPUs don't support bf16, but
+newer cards do, and the same notebook should run on both. The code probes
+`torch.cuda.is_bf16_supported()` and switches accordingly.
 
-### Task 2.3 — Experiments (15 pts)
+The two trainers differ in shape but not in spirit:
 
-**Experiment 1 — Change one word.** We use a small per-word embedding
-dictionary so that shared words keep identical vectors across sentences and
-only the *changed* word actually changes. Plotting attention for `"the cat sat
-on the mat"` next to `"the dog sat on the mat"` shows that the row/column for
-the swapped token moves the most, but because softmax normalizes across the
-row, other tokens shift slightly too. We also print the max absolute
-difference between the two attention matrices as a numeric witness.
+- The decoder-only model uses `trl.SFTTrainer` on a single `text` field,
+  treating the whole prompt-plus-answer as one autoregressive sequence.
+- The encoder-decoder model uses `Seq2SeqTrainer` with a
+  `DataCollatorForSeq2Seq`, tokenising the input and the target separately so
+  the encoder sees the question-plus-level and the decoder sees the answer.
 
-**Experiment 2 — Compare two heads.** We create independent projection
-matrices `W_Q`, `W_K`, `W_V` per head (each projects to `d_k=8`) and plot the
-resulting attention patterns side-by-side. The two patterns differ because
-each head operates in its own subspace.
-
-**Answers** (in the notebook, immediately after the plots):
-1. Yes — changing a word changes its embedding, which changes every
-   dot-product involving that position; softmax then redistributes weight in
-   that row.
-2. Yes — different heads use different projection subspaces and therefore
-   focus on different positions.
-3. Multi-head attention lets the model attend to several kinds of
-   relationships *in parallel* in one layer (syntactic, semantic,
-   positional…), each in a smaller subspace, yielding a richer representation
-   than a single attention pattern could provide.
+After training, both adapters are saved to disk.
 
 ---
 
-## 5. Configuration knobs
+## 4. Measuring what changed
 
-All in cell 11 / cell 14 — change in one place and re-run.
+Evaluation is where the project gets interesting, because the question
+"is the fine-tuned model better?" only has meaning if we can compare it
+honestly with the *same* model before training.
 
-| Knob | Where | Default | Effect |
-|---|---|---|---|
-| `GEN_MODEL` | cell 11 | `meta-llama/Llama-3.3-70B-Instruct` | Labeller + judge model. Swap to an 8B id for cheaper runs. |
-| `N_TRAIN_QUESTIONS` | cell 11 | `150` | Training questions ×3 levels. Raise for more data, lower for faster runs. |
-| `N_TEST_QUESTIONS` | cell 11 | `7` | Yields 21 → trimmed to 20. |
-| LoRA `r`, `lora_alpha`, `lora_dropout` | cell 14 | 16 / 32 / 0.05 | Adapter capacity & regularization. |
-| `num_train_epochs`, `learning_rate` | cell 14 | 3/2e-4 (causal), 5/3e-4 (s2s) | Training schedule. |
-| `bnb_4bit_compute_dtype` | cell 14 | auto bf16/fp16 | Computed automatically from GPU capability. |
+The clean trick we used: a `PeftModel` exposes a `disable_adapter()` context
+manager. Inside that context, the model behaves exactly as the frozen
+quantised base; outside, it behaves as the fine-tuned model. No second model
+load, no version drift, no risk of comparing apples to oranges — just two
+generations from the same object on the same hardware.
 
----
+For each of the 20 test examples we generated:
 
-## 6. Troubleshooting
+- A **base output** (adapter disabled).
+- A **fine-tuned output** (adapter enabled).
 
-- **`401 Unable authenticate`** — `NebiusAPIK.txt` doesn't contain a clean key.
-  The file should hold exactly the key starting with `v1.` — no quotes, line
-  numbers, or extra whitespace. The loader prints a masked preview
-  (`v1.CmQ...vsMkI len=...`) so you can confirm what was read.
-- **`response_format` not supported** — the cell auto-detects this from the
-  error message, disables JSON mode, and retries with free-text + JSON
-  extraction. No action needed.
-- **OOM on a T4** — lower `per_device_train_batch_size` in cell 14 (e.g.
-  SmolLM2 → 2, flan-t5 → 4) or shrink `N_TRAIN_QUESTIONS`.
-- **`NebiusAPIK.txt` disappeared after disconnect** — Colab wipes `/content/`
-  when the runtime is recycled. Re-drag the file into the Files panel and
-  re-run cell 11.
-- **Model id 404** — if Nebius renames a model, set `GEN_MODEL` to the new id
-  listed under your AI Studio dashboard.
+Both were then fed, along with the expected answer, to an **LLM judge** (the
+same Llama-3.3-70B we used as labeller). The judge returned a structured
+verdict — `"Yes" / "No" / "Similar"` plus a one-sentence note — and those
+verdicts populated the comparison tables.
+
+Using an LLM judge here is pragmatic: 20 examples × 2 models × 2 outputs =
+80 generations whose subjective quality would otherwise need manual rating.
+A judge isn't a perfect oracle — it correlates with human preference but can
+miss factual errors — so we kept the raw outputs visible in the table. A
+human can re-grade any row at will; the judge just provides the default.
 
 ---
 
-## 7. Submission checklist
+## 5. What the comparison revealed
 
-- [ ] All cells executed top-to-bottom, outputs visible.
-- [ ] `train_df` and `test_df` displayed in cell 11.
-- [ ] Both fine-tuning runs completed in cell 14.
-- [ ] Both evaluation tables rendered in cell 17 with the 7 required columns.
-- [ ] Discussion (1.4) and conceptual answers (1.5) present.
-- [ ] Attention function, heatmap, both experiments, and the 3 attention
-      answers present (Part 2).
-- [ ] `NebiusAPIK.txt` **removed** before submitting (it's just an input file).
+Two consistent patterns showed up across the rubric.
+
+**The fine-tuned models actually learned the level conditioning.** Before
+fine-tuning, the `expertise level` field in the prompt was largely cosmetic —
+the model would answer the question, but the same answer would come back
+whether you asked for `child` or `expert`. After fine-tuning, the conditioning
+took hold: simpler vocabulary, shorter sentences, and analogies for `child`;
+balanced educational tone for `student`; technical, precise, vocabulary-dense
+text for `expert`. This is exactly the behaviour our dataset was constructed
+to teach.
+
+**Architecture decides the ceiling.** The decoder-only SmolLM2 produced
+longer, more fluent, more stylistically distinct answers across levels — its
+capacity and decoder-only training objective are well matched to free-form,
+style-controlled continuation. The much smaller flan-t5 followed the *format*
+of the target exactly (encoder-decoder training rewards that), but its three
+levels often looked similar, and the `expert` outputs sometimes felt clipped.
+This is not a bug — it's the predictable consequence of an 80M-parameter
+encoder-decoder being asked to produce nuanced expository prose.
+
+A more subtle observation: the seq2seq model rarely *hallucinated structure*
+(it always emitted a clean target string), but it did sometimes hallucinate
+*facts* under capacity pressure. The decoder-only model was less prone to
+factual drift but more prone to over-generation — continuing past a clean
+stopping point. Both behaviours improved after fine-tuning, which taught the
+models to respect the prompt format and to stop after the answer.
+
+---
+
+## 6. The bigger lessons about adaptation
+
+Stepping back from the tables, the project surfaces a few transferable
+points about modern fine-tuning:
+
+- **Prompting and fine-tuning are not competitors — they're a stack.** A good
+  prompt can elicit behaviour the model already has. Fine-tuning teaches
+  behaviour the model resists, makes it consistent across many inputs, and
+  bakes it in so prompts can be shorter (and inference cheaper). Use prompts
+  for what they're good at; reach for QLoRA only when prompts visibly stop
+  working.
+- **The dataset is the lever.** Two small, deliberate signals in our dataset
+  — clear differences between the three levels, and consistent format
+  conventions — produced visible behavioural change. We didn't need more
+  parameters; we needed clearer training signal.
+- **The frozen base does most of the work.** Adapters are tiny because they
+  don't need to relearn language — they need to bias the existing
+  representations toward a new behaviour. That's why QLoRA achieves so much
+  with so few trainable parameters.
+- **Rank is a regulariser.** Raising the LoRA rank gives more adaptive
+  capacity but also more room to memorise the small training set. On a
+  dataset of a few hundred examples, the sweet spot is small (we used 16);
+  on tens of thousands of examples, higher ranks pay off.
+
+---
+
+## 7. Opening up the attention mechanism
+
+The second half of the project rebuilds the operation that makes all of the
+above possible. We implemented scaled dot-product attention from scratch in
+PyTorch:
+
+1. Compute pairwise dot products between every query and every key.
+2. Divide by `√d_k` — without this scaling, large dot-product magnitudes push
+   softmax into a near-one-hot regime where the gradient through softmax
+   vanishes, and training stalls.
+3. Optionally apply a mask (set masked positions to `-∞` *before* softmax so
+   they receive zero probability).
+4. Softmax over the key axis to get attention weights — each query gets a
+   probability distribution over keys.
+5. Take a weighted sum of value vectors using those weights.
+
+A sanity check confirms the output and weight shapes are correct, and that
+every row of weights sums to one (a softmax invariant).
+
+### Visualising what attention "sees"
+
+We then took the sentence *"the cat sat on the mat"*, embedded it with random
+vectors, fed it as Q, K, and V, and plotted the 6×6 attention matrix as a
+heatmap with tokens on both axes. This made one thing very concrete:
+attention is just *learned soft pointers between positions*, and the heatmap
+shows exactly which positions a given query position is pointing at and how
+strongly.
+
+### Probing how attention reacts
+
+Two small experiments turned the static picture into something we could
+interrogate.
+
+**Sensitivity to input.** We rebuilt the heatmap for *"the dog sat on the
+mat"* — one word swapped. To make the comparison meaningful we used a small
+per-word embedding dictionary so that shared words kept identical vectors;
+only `cat → dog` actually changed. The attention pattern shifted, as
+expected, but the shift wasn't confined to that token's row and column:
+because softmax normalises across the whole row, every other token's
+distribution drifted slightly. We also printed the maximum absolute
+difference between the two matrices as a numeric witness. The point: *every
+embedding influences every other entry*, even if only one token actually
+changed.
+
+**Multiple heads see different things.** We created two attention heads, each
+with its own `W_Q, W_K, W_V` projection matrices, and plotted the resulting
+attention matrices side-by-side. The two heads produced visibly different
+patterns. This is exactly the rationale for multi-head attention in real
+Transformers: each head projects the same input into a different subspace, so
+the layer can simultaneously model several different kinds of relationship —
+local syntax, longer-range semantics, positional structure — at the cost of
+making each head a little smaller. The concatenation and output projection
+(which we didn't expand into) then mix the heads' contributions.
+
+---
+
+## 8. Three insights from rebuilding the mechanism
+
+Doing this by hand brought a few things into focus that a library call hides.
+
+- **The √d_k scaling is not cosmetic.** It exists for numerical reasons that
+  only become visible when you remove it: distributions sharpen, softmax
+  saturates, gradients vanish. The scaling is a tiny line of code holding the
+  entire training stack together at higher dimensions.
+- **Attention is a soft routing operation.** It doesn't compute features; it
+  *gathers* them. Each query position decides where to look, and how much,
+  and the result is a context-mixed vector. This is why attention generalises
+  so well across modalities — the operation doesn't assume language.
+- **Heads diverge because their projections do.** Without head-specific
+  projection matrices, multiple heads would be redundant. The diversity in
+  the heatmaps is entirely a consequence of `W_Q, W_K, W_V` being
+  independent — a small architectural decision with outsized representational
+  payoff.
+
+---
+
+## 9. Pulling it together
+
+The two halves of the project mirror each other. In the first half we used a
+quantised, partially trainable Transformer to teach a small model a new
+behaviour cheaply, treating it largely as a black box. In the second half we
+opened the mechanism that does the actual work inside that box and showed,
+on six tokens, why it can learn things at all. The same operation — softmax
+of scaled dot products, weighted by independent projections, repeated across
+heads and layers — underwrites everything from the level-adaptive QA system
+above to the labeller model that generated its training data.
+
+The practical result is a notebook that runs end-to-end on a free Colab T4,
+produces two fine-tuned adapters, generates and judges its own evaluation
+table, and visualises attention from first principles. The pedagogical
+result, hopefully, is a slightly less mysterious view of how modern LLMs are
+adapted and how they work.
